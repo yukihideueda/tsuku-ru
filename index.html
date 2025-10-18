@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SFC風 2D RPG ミニエンジン (1ファイル)</title>
+<style>
+  :root{ --tile:24px; --cols:20; --rows:15; font-family: system-ui, sans-serif; }
+  body{ margin:0; background:#111; color:#fff; display:grid; grid-template-columns: 1fr 320px; gap:8px; height:100dvh; }
+  #stageWrap{ display:grid; place-items:center; background:#222 }
+  #stage{ image-rendering: pixelated; background:#000; box-shadow: 0 0 0 2px #000 inset; }
+  #ui{ padding:10px; background:#1b1b1b; overflow:auto }
+  h1{ font-size:16px; margin:0 0 8px }
+  .row{ display:flex; gap:8px; flex-wrap:wrap; margin:8px 0 }
+  button,select,input{ font-size:14px; padding:6px 10px; border-radius:8px; border:1px solid #333; background:#2c2c2c; color:#fff }
+  button.primary{ background:#3a74ff }
+  .pill{ padding:4px 8px; border-radius:999px; background:#333; font-size:12px }
+  .palette{ display:grid; grid-template-columns: repeat(6, 1fr); gap:6px }
+  .sw{ width:32px; height:32px; border-radius:6px; border:2px solid transparent; cursor:pointer }
+  .sw.sel{ border-color:#fff }
+  .legend{ display:grid; grid-template-columns: 1fr 1fr; gap:6px; font-size:12px }
+  .dlg{ position:fixed; inset:auto 0 0 0; background:#000a; padding:10px; display:none }
+  .dlg .box{ background:#111; border:2px solid #555; padding:10px; max-width:640px; margin:0 auto; border-radius:8px }
+  .kbd{ background:#333; padding:2px 6px; border-radius:4px; font-family:ui-monospace, SFMono-Regular, monospace; font-size:12px }
+  .hint{ font-size:12px; color:#bbb }
+</style>
+</head>
+<body>
+  <div id="stageWrap"><canvas id="stage" width="480" height="360"></canvas></div>
+  <div id="ui">
+    <h1>2D RPG クリエイター（SFC風・ブラウザで動く）</h1>
+    <div class="row"><span class="pill" id="modeTag">編集モード</span>
+      <button id="toggle" class="primary">▶ プレイ</button>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="hint">筆（置くタイル）</div>
+        <div class="palette" id="palette"></div>
+      </div>
+      <div style="flex:1"></div>
+    </div>
+
+    <div class="row legend">
+      <div>草: 歩行可</div><div>壁: 通行不可</div>
+      <div>水: 通行不可</div><div>道: 歩行可</div>
+      <div>家: 通行不可</div><div>NPC: 歩行可（会話イベント）</div>
+      <div>START: プレイヤ開始位置</div><div>宝箱: 歩行可（拾得イベント）</div>
+    </div>
+
+    <div class="row">
+      <button id="clear">🧹 全消し（草で塗る）</button>
+      <button id="exportBtn">💾 エクスポート</button>
+      <button id="importBtn">📂 インポート</button>
+      <input type="file" id="file" accept="application/json" style="display:none" />
+    </div>
+
+    <div class="row">
+      <div class="hint">操作：編集＝クリックで塗る／右クリックで草。プレイ＝矢印で移動、<span class="kbd">E</span>で会話/開く。</div>
+    </div>
+  </div>
+
+  <div id="dialog" class="dlg"><div class="box" id="dialogBox"></div></div>
+
+<script>
+// --- 基本設定 ---
+const TILE = 24;                 // タイルサイズ(px)
+const COLS = 20, ROWS = 15;      // マップサイズ
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+canvas.width = COLS * TILE; canvas.height = ROWS * TILE;
+const modeTag = document.getElementById('modeTag');
+const toggleBtn = document.getElementById('toggle');
+const dlg = document.getElementById('dialog');
+const dlgBox = document.getElementById('dialogBox');
+
+// タイル定義（見た目＆当たり＆イベント種）
+const TILES = [
+  { id:0,  name:'草',   col:'#2d7d46', pass:true },
+  { id:1,  name:'壁',   col:'#5b4a3a', pass:false },
+  { id:2,  name:'水',   col:'#2a6fd1', pass:false },
+  { id:3,  name:'道',   col:'#b08b55', pass:true },
+  { id:4,  name:'家',   col:'#7a2f2f', pass:false },
+  { id:5,  name:'NPC',  col:'#ffd45a', pass:true, event:'talk' },
+  { id:6,  name:'START',col:'#ffffff', pass:true, event:'start' },
+  { id:7,  name:'宝箱', col:'#c79a00', pass:true, event:'chest' },
+];
+
+// パレットUI
+const palette = document.getElementById('palette');
+let brush = 0;
+function buildPalette(){
+  palette.innerHTML = '';
+  TILES.forEach((t,i)=>{
+    const sw = document.createElement('button');
+    sw.className='sw'+(i===brush?' sel':'');
+    sw.style.background = t.col;
+    sw.title = `#${t.id} ${t.name}`;
+    sw.onclick = ()=>{ brush=i; buildPalette(); };
+    palette.appendChild(sw);
+  });
+}
+buildPalette();
+
+// マップデータ（2次元）
+let map = Array.from({length:ROWS}, _=> Array(COLS).fill(0));
+// 既定：地面を草、中央に道
+for(let y=0;y<ROWS;y++){
+  for(let x=0;x<COLS;x++){
+    map[y][x] = 0;
+    if (y===Math.floor(ROWS/2)) map[y][x]=3;
+  }
+}
+map[Math.floor(ROWS/2)][2]=6; // START
+map[Math.floor(ROWS/2)][5]=5; // NPC
+map[Math.floor(ROWS/2)][10]=7;// 宝箱
+
+// イベントデータ（座標キー"x,y"→オブジェクト）
+let events = {
+  '5,'+Math.floor(ROWS/2): { type:'talk', text:[
+    'ようこそ！この世界は君の手で作れるよ。',
+    '右上のパレットからタイルを選んで、クリックで配置！',
+  ]},
+  '10,'+Math.floor(ROWS/2): { type:'chest', item:'ポーション', opened:false },
+};
+
+// プレイヤ
+let player = { x:2, y:Math.floor(ROWS/2), px:0, py:0 };
+
+// 画面の描画
+function draw(){
+  // タイル
+  for(let y=0;y<ROWS;y++){
+    for(let x=0;x<COLS;x++){
+      const t = TILES[ map[y][x] ];
+      ctx.fillStyle = t.col; ctx.fillRect(x*TILE,y*TILE,TILE,TILE);
+      // デバッグ用に微妙にグリッド
+      ctx.fillStyle = '#00000026';
+      ctx.fillRect(x*TILE, y*TILE, TILE, 1);
+      ctx.fillRect(x*TILE, y*TILE, 1, TILE);
+      if (t.event==='start'){
+        ctx.strokeStyle='#000'; ctx.strokeRect(x*TILE+4,y*TILE+4,TILE-8,TILE-8);
+      }
+      if (t.event==='chest'){
+        ctx.strokeStyle='#000'; ctx.strokeRect(x*TILE+6,y*TILE+6,TILE-12,TILE-12);
+      }
+      if (t.event==='talk'){
+        ctx.fillStyle='#000'; ctx.fillRect(x*TILE+8,y*TILE+8,8,8);
+      }
+    }
+  }
+  // プレイヤ
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(player.x*TILE+6, player.y*TILE+2, TILE-12, TILE-4);
+  ctx.fillStyle = '#3aa3ff';
+  ctx.fillRect(player.x*TILE+8, player.y*TILE+4, TILE-16, TILE-12);
+}
+
+let editMode = true;
+function setMode(edit){
+  editMode = edit; modeTag.textContent = edit? '編集モード':'プレイモード';
+  toggleBtn.textContent = edit? '▶ プレイ':'■ 編集へ戻る';
+  if (!edit) ensureStartSpawn();
+  draw();
+}
+
+toggleBtn.onclick = ()=> setMode(!editMode);
+
+// 編集：クリックで塗る、右クリックで草
+canvas.addEventListener('contextmenu', e=> e.preventDefault());
+canvas.addEventListener('mousedown', e=>{
+  if (!editMode) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor((e.clientX - rect.left)/TILE);
+  const y = Math.floor((e.clientY - rect.top)/TILE);
+  if (x<0||y<0||x>=COLS||y>=ROWS) return;
+  const put = (e.button===2)?0:brush;
+  map[y][x] = put;
+  // START更新ならプレイヤ位置も更新
+  if (TILES[put].event==='start'){ player.x=x; player.y=y; }
+  draw();
+});
+
+// プレイ：移動＆イベント
+window.addEventListener('keydown', e=>{
+  if (dlg.style.display==='block'){
+    if (e.key==='Enter' || e.key===' ' || e.key==='Escape') closeDialog();
+    return;
+  }
+  if (!editMode){
+    const dir = { ArrowUp:[0,-1], ArrowDown:[0,1], ArrowLeft:[-1,0], ArrowRight:[1,0] }[e.key];
+    if (dir){
+      const nx = player.x + dir[0];
+      const ny = player.y + dir[1];
+      if (nx>=0&&ny>=0&&nx<COLS&&ny<ROWS){
+        const tile = TILES[ map[ny][nx] ];
+        if (tile.pass){ player.x=nx; player.y=ny; draw(); }
+      }
+    }
+    if (e.key.toLowerCase()==='e'){
+      triggerEventAt(player.x, player.y);
+    }
+  }
+});
+
+function ensureStartSpawn(){
+  // STARTが無ければ (x2,y7) に置く
+  let found=false;
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+    if (TILES[ map[y][x] ].event==='start'){ player.x=x; player.y=y; found=true; break; }
+  }
+  if (!found){ map[Math.floor(ROWS/2)][2]=6; player.x=2; player.y=Math.floor(ROWS/2); }
+}
+
+function triggerEventAt(x,y){
+  const key = `${x},${y}`;
+  const ev = events[key];
+  const type = TILES[ map[y][x] ].event;
+  if (!ev && !type) return; // 何もなし
+  if ((type==='talk') || (ev && ev.type==='talk')){
+    const lines = (ev&&ev.text) || ['……（無言のNPCだ）'];
+    showDialog(lines.join('<br>'));
+  } else if ((type==='chest') || (ev && ev.type==='chest')){
+    if (ev && ev.opened){ showDialog('空っぽだ'); return; }
+    const item = (ev&&ev.item) || '何か';
+    showDialog(`${item} を手に入れた！`);
+    if (ev){ ev.opened=true; }
+  }
+}
+
+function showDialog(html){
+  dlgBox.innerHTML = html + '<div class="hint" style="margin-top:8px">Enter/Space/Escで閉じる</div>';
+  dlg.style.display='block';
+}
+function closeDialog(){ dlg.style.display='none'; }
+
+document.getElementById('clear').onclick = ()=>{
+  if (!confirm('マップを草で全消ししますか？')) return;
+  map = Array.from({length:ROWS}, _=> Array(COLS).fill(0));
+  events = {}; draw();
+};
+
+// エクスポート（JSONダウンロード）
+function exportJSON(){
+  const data = { cols:COLS, rows:ROWS, map, events, start:[player.x, player.y] };
+  const blob = new Blob([JSON.stringify(data)], {type:'application/json'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'world.json'; a.click(); URL.revokeObjectURL(a.href);
+}
+
+// インポート
+function importJSON(file){
+  const fr = new FileReader(); fr.onload = ()=>{
+    const obj = JSON.parse(fr.result);
+    if (obj.cols!==COLS || obj.rows!==ROWS){ alert('サイズが一致しません'); return; }
+    map = obj.map; events = obj.events||{}; if (obj.start){ player.x=obj.start[0]; player.y=obj.start[1]; }
+    draw();
+  }; fr.readAsText(file);
+}
+
+// ボタン
+const exportBtn = document.getElementById('exportBtn');
+const importBtn = document.getElementById('importBtn');
+const fileInp = document.getElementById('file');
+exportBtn.onclick = exportJSON;
+importBtn.onclick = ()=> fileInp.click();
+fileInp.onchange = ()=>{ if (fileInp.files[0]) importJSON(fileInp.files[0]); };
+
+// 初回描画
+setMode(true);
+</script>
+</body>
+</html>
